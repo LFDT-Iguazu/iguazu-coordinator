@@ -65,7 +65,7 @@ iguazu-coordinator/
 go build -o iguazu-coordinator ./cmd/
 ```
 
-Requires Go 1.21+.
+Requires Go 1.26+.
 
 ---
 

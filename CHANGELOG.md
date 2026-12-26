@@ -3,7 +3,7 @@
 Release notes for every version are published with its
 [GitHub Release](https://github.com/LFDT-Iguazu/iguazu-coordinator/releases).
 
-## Unreleased
+## v0.3.0
 
 ### Changed
 
