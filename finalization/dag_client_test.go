@@ -19,9 +19,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	dagTypes "github.com/LFDT-Iguazu/iguazu-types/blockdag/types"
 	"github.com/LFDT-Iguazu/iguazu-types/common"
@@ -52,11 +56,154 @@ func newTestGwat(t *testing.T, status int, body string, got *map[string]json.Raw
 	return c
 }
 
-func TestNewGwatClient_RejectsNonHTTPScheme(t *testing.T) {
-	_, err := NewGwatClient("ws://localhost:8546")
-	require.Error(t, err)
-	_, err = NewGwatClient("/tmp/gwat.ipc")
-	require.Error(t, err)
+// listenIPC opens a unix socket in a short directory: t.TempDir may exceed the
+// length limit of a socket path.
+func listenIPC(t *testing.T) (net.Listener, string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gwat")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "gwat.ipc")
+	l, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	return l, path
+}
+
+// newTestGwatIPC starts an IPC server that sends every decoded JSON-RPC request to
+// the returned channel and replies with body. Like gwat, it keeps the connection
+// open after the reply.
+func newTestGwatIPC(t *testing.T, body string) (*GwatClient, <-chan map[string]json.RawMessage) {
+	t.Helper()
+	l, path := listenIPC(t)
+	got := make(chan map[string]json.RawMessage, 10)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				dec := json.NewDecoder(conn)
+				for {
+					var req map[string]json.RawMessage
+					if dec.Decode(&req) != nil {
+						return
+					}
+					got <- req
+					_, _ = conn.Write([]byte(body + "\n"))
+				}
+			}()
+		}
+	}()
+
+	c, err := NewGwatClient(path)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	return c, got
+}
+
+func TestNewGwatClient_Endpoint(t *testing.T) {
+	for _, endpoint := range []string{"", "ws://localhost:8546", "localhost:8545", "127.0.0.1:8545", "unix://", "unix://tmp/gwat.ipc"} {
+		_, err := NewGwatClient(endpoint)
+		assert.Error(t, err, endpoint)
+	}
+	for endpoint, path := range map[string]string{
+		"/tmp/gwat.ipc":        "/tmp/gwat.ipc",
+		"data/gwat.ipc":        "data/gwat.ipc",
+		"unix:///tmp/gwat.ipc": "/tmp/gwat.ipc",
+	} {
+		c, err := NewGwatClient(endpoint)
+		require.NoError(t, err, endpoint)
+		assert.True(t, c.ipc, endpoint)
+		assert.Equal(t, path, c.endpoint)
+	}
+	c, err := NewGwatClient("http://localhost:8545")
+	require.NoError(t, err)
+	assert.False(t, c.ipc)
+}
+
+func TestIPC_ExecutionDagFinalize(t *testing.T) {
+	c, got := newTestGwatIPC(t, `{"jsonrpc":"2.0","id":1,"result":{"lfSpine":"0x0000000000000000000000000000000000000000000000000000000000000011","cpEpoch":7}}`)
+	params := &dagTypes.FinalizationParams{Spines: common.HashArray{common.HexToHash("0x44")}, SyncMode: dagTypes.HeadSync}
+	wantParams, err := json.Marshal([]interface{}{params})
+	require.NoError(t, err)
+
+	// The second call checks that the client does not depend on the first connection.
+	for _, id := range []string{"1", "2"} {
+		res, err := c.ExecutionDagFinalize(context.Background(), params)
+		require.NoError(t, err)
+		require.NotNil(t, res.LFSpine)
+		assert.Equal(t, common.HexToHash("0x11"), *res.LFSpine)
+		require.NotNil(t, res.CpEpoch)
+		assert.Equal(t, uint64(7), *res.CpEpoch)
+
+		req := <-got
+		assert.JSONEq(t, `"2.0"`, string(req["jsonrpc"]))
+		assert.JSONEq(t, id, string(req["id"]))
+		assert.JSONEq(t, `"dag_finalize"`, string(req["method"]))
+		assert.JSONEq(t, string(wantParams), string(req["params"]))
+	}
+}
+
+func TestIPC_RPCError(t *testing.T) {
+	c, _ := newTestGwatIPC(t, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`)
+	_, err := c.ExecutionDagCoordinatedState(context.Background())
+	require.ErrorContains(t, err, "method not found")
+}
+
+func TestIPC_NoSocket(t *testing.T) {
+	c, err := NewGwatClient(filepath.Join(t.TempDir(), "none.ipc"))
+	require.NoError(t, err)
+	_, err = c.ExecutionDagCoordinatedState(context.Background())
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestIPC_ConnectionClosed(t *testing.T) {
+	l, path := listenIPC(t)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_ = json.NewDecoder(conn).Decode(new(json.RawMessage))
+		_ = conn.Close()
+	}()
+	c, err := NewGwatClient(path)
+	require.NoError(t, err)
+	_, err = c.ExecutionDagCoordinatedState(context.Background())
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestIPC_ContextCanceled(t *testing.T) {
+	l, path := listenIPC(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		// Cancel after the request is received and never reply.
+		_ = json.NewDecoder(conn).Decode(new(json.RawMessage))
+		cancel()
+	}()
+	c, err := NewGwatClient(path)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ExecutionDagCoordinatedState(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("call is not interrupted by context cancellation")
+	}
 }
 
 func TestExecutionDagFinalize_Success(t *testing.T) {

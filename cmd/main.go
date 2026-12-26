@@ -24,7 +24,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/LFDT-Iguazu/iguazu-coordinator/finalization"
 	"github.com/sirupsen/logrus"
@@ -42,11 +41,13 @@ var (
 		EnvVars: []string{"WF_COORDINATOR_GRPC"},
 		Value:   "localhost:4000",
 	}
-	flagGwatHTTP = &cli.StringFlag{
-		Name:    "gwat-http",
-		Usage:   "gwat JSON-RPC HTTP endpoint",
-		EnvVars: []string{"WF_GWAT_HTTP"},
-		Value:   "http://localhost:8545",
+	// gwat-http and WF_GWAT_HTTP are the names used up to v0.2.0, kept for compatibility.
+	flagGwatEndpoint = &cli.StringFlag{
+		Name:     "gwat-endpoint",
+		Aliases:  []string{"gwat-http"},
+		Usage:    "gwat JSON-RPC endpoint: IPC socket path (/path/gwat.ipc or unix:///path/gwat.ipc) or HTTP URL",
+		EnvVars:  []string{"WF_GWAT_ENDPOINT", "WF_GWAT_HTTP"},
+		Required: true,
 	}
 	flagLogLevel = &cli.StringFlag{
 		Name:    "log-level",
@@ -62,7 +63,7 @@ func main() {
 		Usage: "Iguazu sidecar: dag-finalization loop (Apache 2.0)",
 		Flags: []cli.Flag{
 			flagCoordinatorGRPC,
-			flagGwatHTTP,
+			flagGwatEndpoint,
 			flagLogLevel,
 		},
 		Action: run,
@@ -82,7 +83,7 @@ func run(cliCtx *cli.Context) error {
 	logrus.SetLevel(level)
 
 	coordEndpoint := cliCtx.String(flagCoordinatorGRPC.Name)
-	gwatEndpoint := cliCtx.String(flagGwatHTTP.Name)
+	gwatEndpoint := cliCtx.String(flagGwatEndpoint.Name)
 
 	log.WithFields(logrus.Fields{
 		"coordinator": coordEndpoint,
@@ -106,18 +107,10 @@ func run(cliCtx *cli.Context) error {
 	}
 	defer coordConn.Close()
 
-	var gwatClient *finalization.GwatClient
-	for {
-		gwatClient, err = finalization.NewGwatClient(gwatEndpoint)
-		if err == nil {
-			break
-		}
-		log.WithError(err).Warn("gwat not ready, retrying in 5s")
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(5 * time.Second):
-		}
+	// This only validates the endpoint. If gwat is down, the finalization loop retries.
+	gwatClient, err := finalization.NewGwatClient(gwatEndpoint)
+	if err != nil {
+		return err
 	}
 	defer gwatClient.Close()
 

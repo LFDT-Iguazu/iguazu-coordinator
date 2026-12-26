@@ -3,6 +3,20 @@
 Release notes for every version are published with its
 [GitHub Release](https://github.com/LFDT-Iguazu/iguazu-coordinator/releases).
 
+## Unreleased
+
+### Changed
+
+- `--gwat-http` (`WF_GWAT_HTTP`) is renamed to `--gwat-endpoint` (`WF_GWAT_ENDPOINT`); the old names still work. The endpoint is now required: the former default `http://localhost:8545` does not serve the `dag_*` methods.
+
+### Added
+
+- `--gwat-endpoint` accepts a path of the gwat IPC socket (`/path/gwat.ipc` or `unix:///path/gwat.ipc`) in addition to an HTTP URL. gwat does not serve the `dag_*` methods on its regular HTTP port, so the sidecar could not call `dag_finalize` without a proxy.
+
+### Fixed
+
+- An invalid gwat endpoint stops the process with an error at startup instead of being retried every 5 seconds forever.
+
 ## v0.2.0
 
 ### Changed

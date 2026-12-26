@@ -24,7 +24,7 @@ coordinator (GPL-3.0)           iguazu-coordinator (Apache 2.0)
 │   SubmitFinalization  │       │  finalization/dag_client.go│
 │     Result            │       │    dag_finalize (JSON-RPC) │
 └───────────────────────┘       └──────────┬─────────────────┘
-                                           │ HTTP JSON-RPC
+                                           │ JSON-RPC over IPC
                                     ┌──────▼──────┐
                                     │  gwat / iguazu-engine │
                                     └─────────────┘
@@ -74,15 +74,22 @@ Requires Go 1.21+.
 ```bash
 ./iguazu-coordinator \
   --coordinator-grpc localhost:4000 \
-  --gwat-http       http://localhost:8545 \
+  --gwat-endpoint   /path/to/gwat.ipc \
   --log-level       info
 ```
 
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
 | `--coordinator-grpc` | `WF_COORDINATOR_GRPC` | `localhost:4000` | Coordinator gRPC endpoint (`host:port` or `unix:///path`) |
-| `--gwat-http` | `WF_GWAT_HTTP` | `http://localhost:8545` | gwat JSON-RPC HTTP endpoint |
+| `--gwat-endpoint` | `WF_GWAT_ENDPOINT` | required | gwat JSON-RPC endpoint: IPC socket path (`/path/to/gwat.ipc` or `unix:///path/to/gwat.ipc`) or HTTP URL |
 | `--log-level` | `WF_LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
+
+Use the IPC socket: gwat serves the `dag_*` methods only over IPC and over its JWT-authenticated
+HTTP port (`--authrpc.port`). They are not available on the regular HTTP port, and
+`iguazu-coordinator` does not support JWT. The process must run on the same machine as gwat, under
+a user that can access the socket (gwat creates it with mode `0600`).
+
+`--gwat-http` and `WF_GWAT_HTTP`, the names used up to v0.2.0, still work.
 
 The process exits cleanly on `SIGINT` / `SIGTERM`.
 
@@ -108,7 +115,7 @@ go test ./...
 | `github.com/pkg/errors` | BSD-2-Clause | error wrapping |
 
 No dependency on `coordinator`, `gwat` or any other GPL/LGPL code. gwat is reached only over
-JSON-RPC (`dag_finalize`, `dag_coordinatedState`) by a minimal client built on `net/http`.
+JSON-RPC (`dag_finalize`, `dag_coordinatedState`) by a minimal client built on the Go standard library.
 
 ---
 
